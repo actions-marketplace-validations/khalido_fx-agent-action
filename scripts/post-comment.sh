@@ -54,6 +54,32 @@ existing=$(gh api "repos/$repo/issues/$ISSUE_NUMBER/comments" --paginate \
   --jq "[.[] | select((.body // \"\") | startswith(\"$MARKER\"))] | last // empty" 2>/dev/null || true)
 existing_id=$(printf '%s' "$existing" | jq -r '.id // empty' 2>/dev/null || true)
 
+# Quiet opt-out for automatic issue notes: when the agent had nothing
+# non-obvious to add from the code, it replies `NO_COMMENT`. Skip posting
+# noise on a fresh issue and leave a 👍 reaction so people see it was checked.
+# If an earlier note comment already exists (e.g. after `issues: edited`),
+# refresh it to one quiet line so a stale note is never left up. Never applies
+# to explicit `/fx` comments: a person who asked gets a reply.
+if [ "${GITHUB_EVENT_NAME:-}" = "issues" ] \
+   && [ "${RUN_FAILED:-success}" != "failure" ] \
+   && [ "${PR_OUTCOME:-}" != "failure" ] \
+   && [ "${PR_UNPUSHED:-}" != "true" ] \
+   && [ -z "${PR_URL:-}" ] \
+   && [ -n "${RESPONSE_PATH:-}" ] && [ -s "${RESPONSE_PATH:-}" ]; then
+  trimmed=$(tr -d '`\r\n' < "$RESPONSE_PATH" | sed -E 's/^[[:space:]*_]+//; s/[[:space:]*_.]+$//')
+  if [ "$trimmed" = "NO_COMMENT" ]; then
+    gh api -X POST "repos/$repo/issues/$ISSUE_NUMBER/reactions" -f content='+1' >/dev/null 2>&1 || true
+    if [ -z "$existing_id" ]; then
+      echo "Agent returned NO_COMMENT; skipped posting and reacted 👍 on #$ISSUE_NUMBER" >&2
+      echo "url=" >> "$GITHUB_OUTPUT"
+      exit 0
+    fi
+    RESPONSE_PATH="$RUNNER_TEMP/fx-quiet-refresh.md"
+    printf 'Nothing further to add after the latest edit.\n' > "$RESPONSE_PATH"
+    echo "Agent returned NO_COMMENT on edited #$ISSUE_NUMBER; refreshing existing note and reacting 👍" >&2
+  fi
+fi
+
 # --- the run ledger -----------------------------------------------------------
 # A comment that is rewritten on every edit would otherwise show only the last
 # run's cost. So each run is appended to a hidden JSON line under the marker,
@@ -75,8 +101,8 @@ runs=$(printf '%s' "$previous" | jq -c --argjson r "$this_run" '. + [$r] | .[-6:
 # Cents with one decimal; dollars from $1. Tokens in k from a thousand.
 footer=$(printf '%s' "$runs" | jq -r '
   def cents: if . == null then "?" elif . >= 1 then "$" + (. * 100 | round / 100 | tostring) else ((. * 1000 | round) / 10 | tostring) + "¢" end;
-  # ≤ when the figure is a list-price ceiling, which every run is since fx 0.0.14.
-  def costof: (if .est == true then "≤" else "" end) + (.c | cents);
+  # ~ when the figure is a list-price estimate, which every run is since fx 0.0.14.
+  def costof: (if .est == true then "~" else "" end) + (.c | cents);
   # who served it, from resolved_provider in fx ask --json; the quality varies by provider.
   def via: if (.p // "") != "" then " via " + .p else "" end;
   def k: if . == null then "?" elif . >= 1000 then ((. / 100 | round) / 10 | tostring) + "k" else tostring end;
@@ -87,7 +113,7 @@ footer=$(printf '%s' "$runs" | jq -r '
   (.[-1]) as $n
   | ["[fx](https://fx.sh) `\($n.m)`\($n | via) · \($n.i | k) in / \($n.o | k) out · \($n | costof)\($n.s | secs)\($n | at)\($n | mem) · [run](\($n.u))"]
   + [ .[:-1] | reverse | .[] | "earlier · \(costof)\(.s | secs) · [run](\(.u))" ]
-  + (if length > 1 then ["\(length) runs · \(if any(.[]; .est == true) then "≤" else "" end)\([.[].c | select(. != null)] | add | cents) total"] else [] end)
+  + (if length > 1 then ["\(length) runs · \(if any(.[]; .est == true) then "~" else "" end)\([.[].c | select(. != null)] | add | cents) total"] else [] end)
   | .[]')
 
 {
@@ -101,11 +127,16 @@ footer=$(printf '%s' "$runs" | jq -r '
     printf '**No pull request was opened.** The agent asked for one, but this job cannot push a branch, so the change below was not kept. Give the job `contents: write` if it should be able to.\n\n'
   fi
   if [ -n "${RESPONSE_PATH:-}" ] && [ -s "${RESPONSE_PATH:-}" ]; then
-    if [ "$(wc -c < "$RESPONSE_PATH")" -gt "$LIMIT" ]; then
-      head -c "$LIMIT" "$RESPONSE_PATH"
+    # Defang @mentions on a copy before publishing so an agent answer never
+    # accidentally pages GitHub users or teams (e.g. `@fx` or `@org/team`).
+    clean_resp="$RUNNER_TEMP/fx-response-clean.md"
+    cp "$RESPONSE_PATH" "$clean_resp"
+    python3 "$(dirname "$0")/sanitize.py" --defang-mentions "$clean_resp"
+    if [ "$(wc -c < "$clean_resp")" -gt "$LIMIT" ]; then
+      head -c "$LIMIT" "$clean_resp"
       printf '\n\n*Answer truncated — the rest is in the [step summary](%s).*\n' "$run_url"
     else
-      cat "$RESPONSE_PATH"
+      cat "$clean_resp"
     fi
   else
     printf 'The run failed before there was an answer. The [log](%s) says why.\n' "$run_url"

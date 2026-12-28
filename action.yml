@@ -152,10 +152,13 @@ inputs:
     description: >-
       Gateway providers to try first for the model, up to 8 comma-separated
       slugs as the gateway spells them (`deepseek, fireworks`), then its default
-      routing. Empty is the gateway's own choice. Set here either way, so a
-      repo's `.fx.json` cannot route the run.
+      routing. The default suits the default model: of four DeepSeek hosts
+      tested, wafer was the cheapest and among the fastest with correct
+      answers, baseten is the fallback, and both keep no data. A model those two do not serve ignores
+      it. Empty is the gateway's own choice. Set here either way, so a repo's
+      `.fx.json` cannot route the run.
     required: false
-    default: ''
+    default: 'wafer, baseten'
   timeout_minutes:
     description: >-
       Stop fx after this many minutes and report the run as failed. fx waits
@@ -195,15 +198,14 @@ inputs:
     default: 'true'
   max_cost:
     description: >-
-      Fail the step when the run's cost ceiling (the footer's `≤` figure,
-      list price with no cache discount, several times the real cost) is
-      over this many US dollars. A tripwire, not a brake. The real brake is a budget on the AI Gateway key
+      Fail the step when the run's estimated cost (the footer's `~` figure,
+      the main agent's tokens at list price) is over this many US dollars. A tripwire, not a brake. The real brake is a budget on the AI Gateway key
       itself (`vercel ai-gateway api-keys create --limit 3 --refresh-period weekly`), which the
       gateway enforces with a 402. 0 disables it. A run that trips it after
       asking for a pull request still gets one: the work is done and throwing
       it away helps nobody.
     required: false
-    default: '5'
+    default: '2'
   github_token:
     description: >-
       Defaults to the workflow's own token, which posts as github-actions[bot].
@@ -225,6 +227,21 @@ inputs:
       is always built from the repository root, whatever this says.
     required: false
     default: '.'
+  fx_version:
+    description: >-
+      Exact fx release tag to install (for example `v0.0.18`), as a rollback
+      knob if a new release breaks CI. Leave empty to install the newest
+      stable release older than `minimum_release_age`.
+    required: false
+    default: ''
+  minimum_release_age:
+    description: >-
+      Minimum age of a stable fx GitHub release before this action installs it
+      (e.g. `24h`, `7d`, `0s`). Ignored when `fx_version` is set. Keeps a
+      freshly published release off CI for a day so day-0 regressions shake out
+      first.
+    required: false
+    default: '24h'
 
 outputs:
   response:
@@ -331,22 +348,77 @@ runs:
         ISSUE_NUMBER: ${{ github.event.issue.number }}
       run: bash "${{ github.action_path }}/scripts/react.sh" add
 
-    # fx ships weekly and there is no version input on purpose: pinning an
-    # agent to an old release ages badly, and the whole value here is that fx
-    # keeps getting better. No cache either: the download takes half a second,
+    # fx ships weekly. Defaulting to a 24h cooldown (`minimum_release_age`)
+    # keeps CI tracking current fx while avoiding day-0 regressions; `fx_version`
+    # is the rollback knob. No binary cache: the download takes half a second,
     # and issue and comment runs cannot save a cache anyway (#26).
     - name: Install fx
       shell: bash
-      run: curl -fsSL https://fx.sh/setup.sh | bash
+      env:
+        FX_VERSION: ${{ inputs.fx_version }}
+        MINIMUM_RELEASE_AGE: ${{ inputs.minimum_release_age }}
+        GH_TOKEN: ${{ inputs.github_token }}
+      run: |
+        set -euo pipefail
+        tag=''
+        if [ -n "$FX_VERSION" ]; then
+          [[ "$FX_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.]+)?$ ]] \
+            || { echo "::error::fx_version must be a release tag like v0.0.18 (got '$FX_VERSION')." >&2; exit 1; }
+          tag="$FX_VERSION"
+          echo "Installing pinned fx $tag" >&2
+        elif [ -n "$MINIMUM_RELEASE_AGE" ] && [ "$MINIMUM_RELEASE_AGE" != "0s" ] && [ "$MINIMUM_RELEASE_AGE" != "0" ]; then
+          [[ "$MINIMUM_RELEASE_AGE" =~ ^(0|[1-9][0-9]*)([smhdw])$ ]] \
+            || { echo "::error::minimum_release_age must look like 24h, 7d, or 0s (got '$MINIMUM_RELEASE_AGE')." >&2; exit 1; }
+          releases="$RUNNER_TEMP/fx-releases.json"
+          if gh api "repos/vercel-labs/fx/releases?per_page=30" > "$releases" 2>/dev/null && [ -s "$releases" ]; then
+            tag=$(AGE="$MINIMUM_RELEASE_AGE" python3 - "$releases" <<'PY'
+        import json, os, re, sys
+        from datetime import datetime, timedelta, timezone
+        m = re.fullmatch(r'(0|[1-9][0-9]*)([smhdw])', os.environ['AGE'])
+        units = {'s': 1, 'm': 60, 'h': 3600, 'd': 86400, 'w': 604800}
+        cutoff = datetime.now(timezone.utc) - timedelta(seconds=int(m.group(1)) * units[m.group(2)])
+        best = None
+        for r in json.load(open(sys.argv[1], encoding='utf-8')):
+            if not isinstance(r, dict) or r.get('draft') or r.get('prerelease'):
+                continue
+            t = r.get('tag_name', '')
+            tm = re.fullmatch(r'v(\d+)\.(\d+)\.(\d+)', t)
+            if not tm or not r.get('published_at'):
+                continue
+            pub = datetime.fromisoformat(r['published_at'].replace('Z', '+00:00'))
+            if pub > cutoff:
+                continue
+            ver = tuple(int(x) for x in tm.groups())
+            if best is None or ver > best[0]:
+                best = (ver, t)
+        if best:
+            print(best[1])
+        PY
+            ) || tag=''
+          fi
+          if [ -n "$tag" ]; then
+            echo "Installing fx $tag (minimum_release_age=$MINIMUM_RELEASE_AGE)" >&2
+          else
+            echo "::warning::Could not resolve an fx release for minimum_release_age=$MINIMUM_RELEASE_AGE; falling back to latest." >&2
+          fi
+        fi
+        if [ -n "$tag" ]; then
+          curl -fsSL https://fx.sh/setup.sh | bash -s -- "$tag"
+        else
+          curl -fsSL https://fx.sh/setup.sh | bash
+        fi
 
     # FX_AUTO_UPGRADE=0: fx checks for a newer release on start and can
     # install it in place. In CI that is a second download, and a run that
     # does not match the version it logged.
+    # FX_HOME (fx 0.0.17+): isolate settings, skills and sessions per run so
+    # self-hosted runners never clobber ~/.fx or inherit host approvals/skills.
     - name: Put fx on PATH
       shell: bash
       run: |
         echo "$HOME/.local/bin" >> "$GITHUB_PATH"
         echo "FX_AUTO_UPGRADE=0" >> "$GITHUB_ENV"
+        echo "FX_HOME=$RUNNER_TEMP/fx-home" >> "$GITHUB_ENV"
 
     # The memory file lands in the workspace before the prompt is built, so
     # build-prompt.sh can quote it, and before the tree snapshot, so an edit
@@ -446,20 +518,24 @@ runs:
         PROVIDER_ORDER: ${{ inputs.provider_order }}
       run: |
         set -euo pipefail
-        mkdir -p "$HOME/.fx"
+        fx_home="${FX_HOME:-$HOME/.fx}"
+        mkdir -p "$fx_home"
         steps="${MAX_STEPS:-30}"
         echo "model=$MODEL" >> "$GITHUB_OUTPUT"
         tool_rule=allow; [ "$MODE" = "read" ] && tool_rule=deny
-        # Validated here because fx drops a settings file it cannot parse
-        # whole, and provider_order is not in the read-back below.
+        # Validated here because fx drops a settings file it cannot parse whole.
         providers=$(jq -nc --arg p "$PROVIDER_ORDER" '$p | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != ""))')
         printf '%s' "$providers" | jq -e 'length <= 8 and all(test("^[A-Za-z0-9-]+$"))' >/dev/null \
           || { echo "::error::provider_order takes up to 8 gateway provider slugs, letters, digits and dashes (got '$PROVIDER_ORDER')." >&2; exit 1; }
+        # session_titles and cache_warming are off: CI sessions are throwaway
+        # single-turn runs, so neither background title calls nor Claude cache
+        # warming pings serve any purpose here.
         jq -n --arg model "$MODEL" --argjson steps "$steps" --arg effort "$EFFORT" --arg r "$tool_rule" --argjson po "$providers" \
           '{models:{gateway:$model}, max_agent_steps:$steps, max_tool_result_bytes:65536, context:true,
+            session_titles:false, cache_warming:false,
             provider_order:$po, provider_strict:false,
             permission_mode:"auto", permission:{edit:{"*":$r}, bash:{"*":$r}, shell:{"*":$r}}}
-           + (if $effort != "" then {effort:$effort} else {} end)' > "$HOME/.fx/settings.json"
+           + (if $effort != "" then {effort:$effort} else {} end)' > "$fx_home/settings.json"
 
         rules=$(fx permissions --json 2>/dev/null | jq -c '[.rules[] | "\(.permission)=\(.action)"]')
         # Effort is reported since 0.0.14, echoed unvalidated like the rule keys,
@@ -471,6 +547,16 @@ runs:
           || { echo "::error::fx did not take the settings written for it (wanted '$want', got '$status'). The settings file may be malformed; nothing ran." >&2; exit 1; }
         printf '%s' "$rules" | jq -e --arg r "$tool_rule" 'index("edit=\($r)") != null and index("bash=\($r)") != null and index("shell=\($r)") != null' >/dev/null \
           || { echo "::error::$MODE-mode permission rules did not register: $rules" >&2; exit 1; }
+        # fx config --json (0.0.17+) reads back routing and catches unknown top-level keys.
+        cfg=$(fx config --json 2>/dev/null || true)
+        if [ -n "$cfg" ]; then
+          printf '%s' "$cfg" | jq -e --argjson po "$providers" \
+            '(.unknown | length == 0)
+             and (([.entries[] | {key, value}] | from_entries) as $e
+                  | $e.provider_order == $po and $e.provider_strict == false)' >/dev/null \
+            || { echo "::error::fx config did not match written routing or had unknown keys: $cfg" >&2; exit 1; }
+        fi
+        # Since 0.0.17 fx doctor tests the gateway credential live and exits 1 on failure; log without failing.
         fx doctor --json 2>/dev/null | jq -r '"fx doctor: \(.ok_count) ok, \(.warn_count) warn, \(.fail_count) fail; " + ([.checks[] | select(.status != "ok") | "\(.name): \(.detail)"] | join("; "))' >&2 || true
 
     # fx discovers skills from the workspace upward and from ~/.fx/skills/,
@@ -485,7 +571,8 @@ runs:
       working-directory: ${{ inputs.working_directory }}
       run: |
         set -euo pipefail
-        mkdir -p "$HOME/.fx/skills"
+        fx_home="${FX_HOME:-$HOME/.fx}"
+        mkdir -p "$fx_home/skills"
         names=()
         for src in "$GITHUB_ACTION_PATH/skills" .github/fx/skills; do
           [ -d "$src" ] || continue
@@ -503,8 +590,8 @@ runs:
             [ -f "$d/SKILL.md" ] || continue
             # rm first: cp -R into an existing directory nests instead of
             # replacing, so a repo's skill could never shadow a shipped one.
-            rm -rf "$HOME/.fx/skills/$(basename "$d")"
-            cp -R "$d" "$HOME/.fx/skills/$(basename "$d")"
+            rm -rf "$fx_home/skills/$(basename "$d")"
+            cp -R "$d" "$fx_home/skills/$(basename "$d")"
             names+=("$(basename "$d")")
           done
         done
@@ -609,6 +696,7 @@ runs:
         SESSION_META: >-
           ${{ steps.configure.outputs.model }} · ${{ steps.run.outputs.steps }} steps ·
           ${{ steps.run.outputs.duration }}s · fx ${{ steps.run.outputs.fx_version }}
+        RESULT_PATH: ${{ steps.run.outputs.result_path }}
       run: |
         python3 "${{ github.action_path }}/scripts/session-html.py" \
           "${{ steps.run.outputs.session_id }}" "$RUNNER_TEMP/fx-session.html"

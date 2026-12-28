@@ -8,34 +8,137 @@ break and how a release is cut.
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-08
+
+Checked against fx 0.0.18.
+
+### Added
+
+- `fx_version` and `minimum_release_age` (default `24h`) inputs so CI tracks
+  current `fx` releases after a 1-day cooldown while keeping an explicit
+  rollback pin (`v0.0.18`) or `0s` opt-out.
+- Automatic issue notes can now stay quiet when there is nothing non-obvious
+  to add: replying `NO_COMMENT` skips posting on a fresh issue (or refreshes
+  an existing note to one line on `issues: edited`) and leaves a 👍 reaction
+  instead.
+- `build-prompt.sh` pre-fetches open pull requests into `prs.json` on
+  `issues` events (alongside `issues.json`) and failing PR check summaries +
+  failed GitHub Actions logs into `ci-failures.log` on PR events when the
+  token has permission, keeping `GH_TOKEN` out of `fx`. Pre-fetched helper
+  files are excluded from `open-pr.sh` diffs so deleting or editing them never
+  breaks PR creation or leaks into a PR.
+
 ### Changed
 
-- The footer's cost is now a ceiling, marked `≤`, and `max_cost` compares
-  against it. fx 0.0.14 stopped keeping the per-generation ledger the exact
-  figure came from, so the action prices `fx ask`'s tokens at list price with
-  no cache discount: about 9× the real cost on the default model. Without
-  this, the footer showed no cost and 0 tokens on 0.0.14. Checked against
-  fx 0.0.14.
-- `max_cost` defaults to 5 instead of 1, since it now compares against that
-  ceiling: a 1M-token run on `anthropic/claude-sonnet-5` prices at about $3.
-- The default model is `deepseek/deepseek-v4.1-flash-1017`, DeepSeek's 17 October snapshot of
-  v4.1-flash: half the list price, and on a test question here it was right,
-  faster and caught a case the old one missed.
-- The Configure step also reads back `effort`, which `fx status` reports
-  since 0.0.14.
-- fx is downloaded on every run instead of cached. The cache never filled on
-  issue or comment runs, each of which logged a "Failed to save" warning, and
-  the download takes half a second (#26).
+- Switched `README.md`, `docs/guide.md`, and all `examples/*.yml` from
+  `@main` to `@v1`, shortened the README quickstart workflow, noted BYOK
+  support through AI Gateway, and added `llms.txt` plus a copy-paste prompt
+  for setting up the action with a coding agent.
+- Bare `@mentions` in agent comments and PR bodies are wrapped in backticks
+  outside code blocks and URLs before publishing so replies never accidentally
+  page GitHub users or teams.
+- Tightened `open-pr` (and the base prompt) against scope creep and
+  hand-edited dependency versions; unrelated bugs or code smells spotted
+  nearby are left out of the diff and mentioned in a short note instead.
 
-- The thread shows each author's relation to the repo (OWNER, MEMBER,
-  CONTRIBUTOR, NONE…), and the agent is told not to fetch links posted by
-  anyone outside the repo unless the instruction asks. Web search and fetch
-  stay on in every mode.
+### Fixed
+
+- Guard the `issues` trigger in `examples/fx.yml` and `README.md` with
+  `github.event.issue.state == 'open'` so editing a closed issue does not
+  refresh its note.
+
+## [1.5.0] - 2026-12-01
+
+Checked against fx 0.0.18.
+
+### Added
+
+- Subagent token usage from `fx ask --json` (fx 0.0.18+) is included in the
+  footer's cost estimate and `max_cost` check, and subagent transcripts
+  (`fx session <id>/<name> --json`) are rendered in the session HTML artifact.
+- `Configure fx` verifies `provider_order`, `provider_strict`, and unknown
+  top-level settings via `fx config --json` (fx 0.0.17+).
+
+### Changed
+
+- Reworked the base prompt's writing rules into one structured block for
+  clearer GitHub comments: inline backticks for paths, symbols, routes, and
+  short commands; fenced blocks for multi-flag commands and snippets;
+  scannable bold lead-ins and plain `###` headings; parallel list structure;
+  no invented counts or behaviour; and decision defaults ("what happens if
+  nobody acts").
+- In `answer` mode, when asked for a change or PR, the agent now states
+  plainly that the job cannot open one and any scratch edits were discarded,
+  instead of writing in past tense as though changes landed.
+- The `agent`-mode `open-pr` shipping block is omitted when running the
+  built-in issue note (`prompts/issue.md`), removing the conflict with
+  "no pull request from a note".
+- Isolated fx's profile per run under `FX_HOME="$RUNNER_TEMP/fx-home"` (fx
+  0.0.17+) so self-hosted runners never touch `~/.fx`, and disabled
+  `session_titles` and `cache_warming` for throwaway CI runs.
+- Memory compaction runs in a scratch `FX_HOME` with `context: false`,
+  `first_call_tool_choice: "none"`, `max_agent_steps: 1`, and tools denied, so
+  it no longer ships `AGENTS.md` or holds a shell.
+- Shorter README opening, one answers-only recipe, and trust notes in one
+  section (#30).
+
+### Fixed
+
+- Shortened the `open-pr` skill description from 245 to 180 characters so fx
+  0.0.17+'s `toolbox` menu no longer truncates it at 200 characters, and
+  added a 200-character check to CI.
+
+## [1.4.0] - 2026-11-02
+
+Checked against fx 0.0.16.
+
+### Fixed
+
+- The footer shows a cost again, and `max_cost` works again. fx 0.0.14
+  dropped the per-generation ledger the old figure came from, so on 1.3.0 the
+  footer showed no cost and 0 tokens and `max_cost` never tripped. The action
+  now prices `fx ask`'s tokens at the list price of the provider that served
+  them, peak hours included, with cache reads at the cache rate (fx 0.0.16
+  reports them). It is an estimate, marked `~`: the auto reviewer, subagents
+  and web search are not in it, so it runs a little low.
+
+### Changed
+
+- `provider_order` defaults to `wafer, baseten` instead of the gateway's
+  choice. On the default model wafer answered as well as baseten, the
+  gateway's usual pick, in two-thirds of the time for under half the price,
+  and both keep no data. A model neither serves ignores it. Set
+  `provider_order: ''` for the old routing.
+- `max_cost` defaults to 2 instead of 1. A 1M-token run on
+  `anthropic/claude-sonnet-5`, 80% of it cache reads, comes to well under $1,
+  so 2 trips only a run that has gone wrong; a run on the default model costs
+  about a cent.
+- The default model is `deepseek/deepseek-v4.1-flash-1017`, DeepSeek's 17
+  October snapshot of v4.1-flash: half the list price, and on a test question
+  here it was right, faster and caught a case the old one missed.
+- The base prompt tells the agent to match the work to the ask: start with
+  the file or command the ask points at and widen only when that does not
+  answer it. On two questions about this repo, three runs each, steps fell
+  from 6.3 to 4 on average and cost by about a fifth, with answers just as
+  long and just as right.
 - Tighter writing rules in the base prompt: one term per thing, steps with
   one action each and the condition first, no announcing labels ("Summary:"),
   no retelling the issue to the people who wrote it, and a recommendation
   first when someone has to decide. On two issues here, answers came out
   10–18% shorter.
+- The thread shows each author's relation to the repo (OWNER, MEMBER,
+  CONTRIBUTOR, NONE…), and the agent is told not to fetch links posted by
+  anyone outside the repo unless the instruction asks. Web search and fetch
+  stay on in every mode.
+- The `open-pr` skill tells the agent to grep the docs for what a change
+  alters and fix what now reads wrong, in the same pull request.
+- The `compare-models` skill prices a test run by the provider that served
+  it, cache reads included, the same way the footer does.
+- The Configure step also reads back `effort`, which `fx status` reports
+  since 0.0.14.
+- fx is downloaded on every run instead of cached. The cache never filled on
+  issue or comment runs, each of which logged a "Failed to save" warning, and
+  the download takes half a second (#26).
 - The setup line makes a key per repo with a $3 budget that resets weekly and
   counts BYOK spend. A key made before this does not cap BYOK spend, and the
   CLI cannot change that on an existing key: make a new one and reset the
@@ -353,7 +456,10 @@ what changed.
   [`docs/agent-memory.md`](docs/agent-memory.md) as the surveys behind the
   choices.
 
-[Unreleased]: https://github.com/khalido/fx-agent-action/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/khalido/fx-agent-action/compare/v1.6.0...HEAD
+[1.6.0]: https://github.com/khalido/fx-agent-action/compare/v1.5.0...v1.6.0
+[1.5.0]: https://github.com/khalido/fx-agent-action/compare/v1.4.0...v1.5.0
+[1.4.0]: https://github.com/khalido/fx-agent-action/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/khalido/fx-agent-action/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/khalido/fx-agent-action/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/khalido/fx-agent-action/compare/v1.0.0...v1.1.0

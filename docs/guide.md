@@ -13,7 +13,10 @@ Working on the action itself is a different job; that is [`AGENTS.md`](../AGENTS
    edit is the trigger. Taken off at the end.
 3. **Installs fx**, the latest release.
 4. **Builds the prompt**: the base block, the instruction, then the thread as
-   evidence with hidden markup stripped.
+   evidence with hidden markup stripped. On `issues` events it also writes
+   `issues.json` and `prs.json` into the workspace; on PR events with failing
+   checks, it saves failed Actions logs to `ci-failures.log` when the token
+   allows.
 5. **Configures fx** from one settings file, then reads the settings back and
    fails if fx did not take them.
 6. **Runs fx once.** One `fx ask`, the answer scrubbed of anything that looks
@@ -22,7 +25,9 @@ Working on the action itself is a different job; that is [`AGENTS.md`](../AGENTS
    from the difference between the tree before and after.
 8. **Posts one comment per question**, or edits the one it posted before —
    the note refreshes as the issue is edited, and each `/fx` question keeps
-   its own reply, so follow-ups read as pairs. With a footer:
+   its own reply, so follow-ups read as pairs. If an automatic issue note has
+   nothing non-obvious to add (`NO_COMMENT`), it skips posting on a fresh
+   issue and leaves a 👍 reaction instead. With a footer:
    fx, model, tokens, cost in cents, seconds, a link to the run.
 9. **Uploads the session** as one HTML file, kept a week.
 
@@ -220,7 +225,7 @@ PRs it opens, make a GitHub App, install it on the repo, pass its token:
   with:
     app-id: ${{ secrets.FX_APP_ID }}
     private-key: ${{ secrets.FX_APP_PRIVATE_KEY }}
-- uses: khalido/fx-agent-action@main
+- uses: khalido/fx-agent-action@v1
   with:
     github_token: ${{ steps.app.outputs.token }}
 ```
@@ -247,13 +252,12 @@ provider keys against it too. A key per repo shows which repo spent what.
 
 The footer on every comment has the model, the provider that served it
 (`via deepseek`), tokens in and out, the cost in cents and the seconds. The
-cost is a ceiling, marked `≤`: fx reports the run's tokens but not how many
-were cache reads, so the action prices all input at the full list rate. On
-DeepSeek flash, where most input is cached, that is about 10× the real
-figure, and `max_cost` compares against it. The gateway key's budget
-is the real number. The tokens are the main agent's; the auto reviewer and
-web search are not in them. A comment that gets rewritten stacks its earlier
-runs underneath and a total. The script does the adding.
+cost is an estimate, marked `~`: the run's tokens at the list price of the
+provider that served it, cache reads at the cache rate, and `max_cost`
+compares against it. Since fx 0.0.18 subagent tokens are included too; the
+auto reviewer and web search are not, so it still runs a little low. The
+gateway key's budget is the real number. A comment that gets rewritten stacks
+its earlier runs underneath and a total. The script does the adding.
 
 If you add your own provider key to the gateway (BYOK), the gateway bills
 nothing for those calls, so a key made without `--include-byok` no longer
@@ -261,9 +265,15 @@ caps that model's spend; the provider's own account does.
 
 Speed varies with who serves the model. The gateway routes a request for
 `deepseek/deepseek-v4.1-flash-1017` to any of a dozen or more providers at
-different prices and speeds. `provider_order: deepseek, fireworks` tries
-those first, then the pool; the slugs are on the gateway's models page. A
-repo's `.fx.json` cannot change this, because the action always writes it.
+different prices and speeds, from $0.035 to $0.30 per million input. The
+default `provider_order: wafer, baseten` tries those first, then the pool:
+on two questions about this repo, three runs each, wafer answered correctly
+in 9 seconds for 0.28¢ on average, against 14 seconds and 0.68¢ on baseten,
+which the gateway had been choosing. Both are flagged as keeping no data and
+not training on it; DeepSeek's own endpoint is not. A model neither serves
+ignores the setting. The slugs are on the gateway's models page, and `''`
+leaves routing to the gateway. A repo's `.fx.json` cannot change this,
+because the action always writes it.
 BYOK also pins: add your own DeepSeek API key to the gateway and it uses that
 provider first. DeepSeek's own endpoint has peak pricing, double between 01:00
 and 04:00 and 06:00 and 10:00 UTC on weekdays.
@@ -317,7 +327,18 @@ Things that fail on the first day:
   the ruleset APIs on that plan — so there you are trusting those guards and
   everyone with write access. The push does at least refuse to target your
   default branch, which is asserted rather than assumed. If that is not true of your repo, `contents: read`; the
-  agent can then push nothing however it is asked.
+  agent can then push nothing however it is asked. Keeping everything in one
+  composite job is a deliberate simplicity trade-off; evaluating an optional
+  two-job split (read-only agent job uploading an artifact to a separate
+  publisher job) is tracked in [#31](https://github.com/khalido/fx-agent-action/issues/31).
+- **Posted comments and PR bodies defang bare `@mentions`** (wrapping them in
+  backticks outside code blocks) so an agent reply never accidentally pages
+  GitHub users or teams.
+- **Optional PR CI failure logs.** On pull requests, if the job token can
+  read checks and Actions logs (`checks: read` / `actions: read`), failing
+  GitHub Actions logs are saved to `ci-failures.log` in the workspace before
+  `fx` starts, keeping `GH_TOKEN` out of `fx`. Without those scopes it skips
+  quietly.
 - **Read mode can reach the web.** Search and fetch are on, so an injected
   thread that steers the agent could read a file and send it out in a URL.
   The write-access check is the control; only people who could already read
@@ -330,12 +351,14 @@ Things that fail on the first day:
 - **Anyone who can trigger a run can spend the key**, and a thread that talks
   the agent into a command has a shell that can read it. Secrets are scrubbed
   from everything posted; the budget is the control.
-- **`@main` for now.** Every push here reaches every repo on `@main` at its
-  next run, good and bad. That is the right trade while this is young and the
-  people using it are in the same room. Once a release exists, `@v1` moves
-  only when one is published, and is what to use in a repo you do not watch.
-- **Pinning the action does not pin fx.** fx ships weekly and the action
-  installs the latest, on purpose. The footer says which version ran.
+- **Pin `@v1`.** `@v1` moves only when a new `v1.x` release is published and
+  keeps the SemVer contract. Pin `@main` only if you want every commit on the
+  next run.
+- **Pinning the action does not pin fx.** fx ships weekly; by default the
+  action installs the newest stable release older than `minimum_release_age`
+  (`24h`), so day-0 regressions shake out first. Set `fx_version` (e.g.
+  `v0.0.18`) to roll back or pin, or `minimum_release_age: 0s` for bleeding
+  edge. The footer says which version ran.
 
 Found a way past any of this? [SECURITY.md](../SECURITY.md) says where to
 report it.
